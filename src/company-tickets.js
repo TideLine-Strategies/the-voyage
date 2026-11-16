@@ -1,3 +1,4 @@
+import {withTicketOutcomes} from './ticket-outcomes.js';
 import {callbackStatement,creationCallbackStatement,flushWonPlaceCallbacks} from './wonplace-webhooks.js';
 import {ticketResolutionBlocker} from './ticket-resolution-gate.js';
 import {appendWorkReport,contributor,invalidateHumanReviews} from './ticket-work-report.js';
@@ -39,7 +40,7 @@ export async function handleCompanyTickets(request,env,actor,path,executionConte
  const get=async()=>{const row=await db.prepare('SELECT data_json, revision FROM documents WHERE collection=? AND id=?').bind(collection,stored+id).first();return row?{...JSON.parse(row.data_json),revision:row.revision}:null;};
  try{
   if(!id){
-   if(request.method==='GET'){const offset=Math.max(0,Math.min(100000,Number(new URL(request.url).searchParams.get('offset'))||0));const {results}=await db.prepare('SELECT data_json,revision FROM documents WHERE collection=? AND id LIKE ? ORDER BY updated_at DESC LIMIT 101 OFFSET ?').bind(collection,stored+'%',offset).all();return reply({items:results.slice(0,100).map(r=>({...JSON.parse(r.data_json),revision:r.revision})),nextOffset:results.length>100?offset+100:null});}
+   if(request.method==='GET'){const offset=Math.max(0,Math.min(100000,Number(new URL(request.url).searchParams.get('offset'))||0));const {results}=await db.prepare('SELECT data_json,revision FROM documents WHERE collection=? AND id LIKE ? ORDER BY updated_at DESC LIMIT 101 OFFSET ?').bind(collection,stored+'%',offset).all();return reply({items:await withTicketOutcomes(db,company,results.slice(0,100).map(r=>({...JSON.parse(r.data_json),revision:r.revision}))),nextOffset:results.length>100?offset+100:null});}
    if(request.method!=='POST')return reply({error:'Method not allowed'},405);
    const v=await readBody(request),fields=ticketFields(v);if(!fields.title)fail('Title is required');if(v.sourceId&&(company!=='wonplace'||!uuid.test(v.sourceId)))fail('Invalid source report');
    // Stable workspace ID for an original report prevents duplicate triage tickets.
@@ -50,7 +51,7 @@ export async function handleCompanyTickets(request,env,actor,path,executionConte
   }
   const issue=await get();if(!issue)return reply({error:'Ticket not found'},404);
   if(request.method==='GET'){
-   if(!operation)return reply({issue,reviewer:{id:actor.id,name:who}});
+   if(!operation)return reply({issue:(await withTicketOutcomes(db,company,[issue]))[0],reviewer:{id:actor.id,name:who}});
    if(!file||issue.deleted||!issue.attachments.some(a=>a.id===file))return reply({error:'Screenshot not found'},404);
    const row=await db.prepare('SELECT data_json FROM documents WHERE collection=? AND id=?').bind(images,stored+id+':'+file).first();if(!row)return reply({error:'Screenshot not found'},404);const image=JSON.parse(row.data_json),bytes=Uint8Array.from(atob(image.data),c=>c.charCodeAt(0));return new Response(bytes,{headers:{'content-type':image.type,'cache-control':'private, no-store','content-disposition':'inline; filename="screenshot"','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; sandbox"}});
   }
@@ -92,6 +93,6 @@ export async function handleCompanyTickets(request,env,actor,path,executionConte
   statements.push(db.prepare('UPDATE documents SET data_json=?,revision=revision+1,updated_at=? WHERE collection=? AND id=? AND revision=?').bind(JSON.stringify(next),now,collection,stored+id,issue.revision));
   const results=await db.batch(statements);if(results.at(-1).meta.changes!==1)return reply({error:'This ticket changed. Reload before saving; your draft has been kept.'},409);
   if(company==='wonplace'&&executionContext)executionContext.waitUntil(flushWonPlaceCallbacks(env).catch(()=>{}));
-  return reply({issue:{...next,revision:issue.revision+1},reviewer:{id:actor.id,name:who}});
+  return reply({issue:(await withTicketOutcomes(db,company,[{...next,revision:issue.revision+1}]))[0],reviewer:{id:actor.id,name:who}});
  }catch(error){if(error.status)return reply({error:error.message},error.status);throw error;}
 }

@@ -38,3 +38,10 @@ test('validation rejects oversized content, malformed routes and executable scre
  assert.throws(()=>ticketFields({title:''}));assert.throws(()=>ticketFields({links:'javascript:alert(1)'}));assert.throws(()=>ticketFields({status:'invented'}));assert.throws(()=>ticketFields({description:'x'.repeat(12001)}));assert.throws(()=>decodeScreenshot({name:'bad.svg',data:btoa('<svg onload="alert(1)"></svg>')}));
  const env={DB:db()};assert.equal((await request(env,'POST','',{id,title:'x'.repeat(50000)})).status,413);assert.equal((await request(env,'GET','../secret')).status,404);assert.equal((await request(env,'GET','',null,'unknown')).status,400);
 });
+
+test('derived outcome evidence stays product scoped and never overwrites stored ticket status',async()=>{
+ const env={DB:db()};await request(env,'POST','',{id,title:'WonPlace evidence',status:'in_review'});await request(env,'POST','',{id,title:'Voyage evidence'},'voyage');
+ await env.DB.prepare('INSERT INTO documents(collection,id,data_json,updated_at) VALUES(?,?,?,?)').bind('company_ticket_tasks','voyage:123456abcdef',JSON.stringify({ticket:id,taskId:'123456abcdef',snapshot:{state:'working'},receivedAt:Date.now()}),Date.now()).run();
+ const w=(await(await request(env)).json()).items[0],v=(await(await request(env,'GET','',null,'voyage')).json()).items[0];assert.equal(w.outcome.evidence.length,0);assert.equal(v.outcome.evidence.length,1);assert.equal(w.status,'in_review');
+ const stored=JSON.parse((await env.DB.prepare('SELECT data_json FROM documents WHERE collection=? AND id=?').bind('company_tickets','wonplace:'+id).first()).data_json);assert.equal(stored.outcome,undefined);assert.equal(stored.status,'in_review');
+});

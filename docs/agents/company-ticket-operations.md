@@ -233,3 +233,35 @@ uploads only receipt commit, deployment identifier and time, not private evidenc
 payloads. Human review remains a separate authenticated action. Existing version 1
 links retain their earlier rules; neither historical records nor current workers
 are silently reclassified or relaunched.
+
+## Verified outcomes and reporting recovery, November 16
+
+The queue derives delivery stages from existing records. Resolved without a
+current human signature is awaiting acceptance, not human accepted. Every linked
+non-cancelled task needs completion proof and a final exact task/commit report;
+deploy-level work also needs its publication receipt. This projection changes
+no historical status and grants no production authority. Source UUIDs, task IDs,
+commits, receipts and verification links remain inspectable in the detail view.
+
+Progress collection uses one query-only journal pass with independent per-task
+cursors. SQLite may create its WAL/SHM coordination files; mode=rw cannot create
+a missing database and PRAGMA query_only=ON prohibits database data changes.
+Maintenance events remain in the coordinator audit, not in the last delivery
+milestones. Stable terminal tasks stop polling their journal and need no live
+lease. Failed journal reads remain explicit and do not advance acknowledged data.
+
+For a retained terminal task with a sequence conflict, use
+`ticket-task-progress.mjs reconcile --task EXACT_ID` with the existing private
+configuration. The sync lock must be free. This reads the authenticated duplicate
+link, verifies identity and source sequence, and retains the old pending intent
+in a private append-only reconciliation audit before adopting the accepted source
+sequence. It never relaunches a worker or signs acceptance. A cancelled task whose
+original ticket is unavailable can retire its reporting while preserving all
+records. Completed real work with an unavailable ticket remains a restore or
+owner reconciliation gate. Never infer the ticket from a similar title.
+
+`node scripts/check-ticket-outcomes.mjs` runs isolated fictional browser fixtures
+for workspace and outcome interactions. Set PLAYWRIGHT_MODULE to the installed
+module. It launches no model and changes no real facility records. Use resource-run
+outside managed release checks. Existing protected release and exact WonPlace
+production approval boundaries are unchanged.

@@ -1,0 +1,6 @@
+// A fresh fixture process per run prevents cross-test data races.
+import {spawn} from 'node:child_process';import path from 'node:path';
+const server=spawn(process.execPath,['scripts/preview-ticket-workspace.mjs'],{env:{...process.env,TICKET_PREVIEW_PORT:'0'},stdio:['ignore','pipe','inherit']});
+const origin=await new Promise((resolve,reject)=>{let text='';const timeout=setTimeout(()=>reject(Error('Preview did not start')),15000);server.on('error',reject);server.on('exit',code=>{clearTimeout(timeout);reject(Error('Preview exited: '+code));});server.stdout.on('data',chunk=>{text+=chunk;const match=text.match(/Synthetic preview: (http:\/\/127\.0\.0\.1:\d+)/);if(match){clearTimeout(timeout);resolve(match[1]);}});}).catch(error=>{server.kill();throw error;});
+const run=file=>new Promise((resolve,reject)=>{const child=spawn(process.execPath,[file],{env:{...process.env,TICKET_PREVIEW_ORIGIN:origin,TICKET_SCREENSHOT_DIR:process.env.TICKET_OUTCOME_ARTIFACTS||path.join('/tmp','voyage-outcomes-'+(process.env.AGENT_RELEASE_TASK||process.pid))},stdio:'inherit'});child.on('error',reject);child.on('exit',code=>code===0?resolve():reject(Error(file+' failed: '+code)));});
+try{await run('scripts/verify-ticket-workspace.mjs');await run('scripts/verify-ticket-outcomes.mjs');}finally{server.kill('SIGTERM');}
