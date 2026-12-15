@@ -32,9 +32,16 @@ d=sqlite3.connect('file:'+sys.argv[1]+'?mode=rw',uri=True,timeout=5)
 d.execute('PRAGMA query_only=ON')
 try:
  d.execute('BEGIN')
- for event_id,task_id,at,kind in d.execute("SELECT id,task_id,CAST(at*1000 AS INTEGER),kind FROM events WHERE id>? AND kind!='updated' ORDER BY id",(min(cursors.values()),)):
-  if task_id not in cursors or event_id<=cursors[task_id] or len(result[task_id])>=50: continue
-  if kind.startswith(('apfs_clone_','integration_cleanup_')): continue
+ # Keep maintenance and unrequested tasks in SQLite. Only milestones can advance a task cursor.
+ query = """SELECT id,task_id,CAST(at*1000 AS INTEGER),kind
+              FROM events
+             WHERE id>? AND task_id IN (SELECT value FROM json_each(?))
+               AND kind!='updated'
+               AND kind NOT GLOB 'apfs_clone_*'
+               AND kind NOT GLOB 'integration_cleanup_*'
+             ORDER BY id"""
+ for event_id,task_id,at,kind in d.execute(query,(min(cursors.values()),json.dumps(list(cursors)))):
+  if event_id<=cursors[task_id] or len(result[task_id])>=50: continue
   result[task_id].append({'id':event_id,'at':at,'kind':kind})
 finally:
  d.close()
@@ -43,14 +50,24 @@ print(json.dumps(result))`;
  catch(error){const category=String(error.stderr||'').match(/(?:sqlite3\.\w+Error|OSError):[^\n]+/)?.[0]||error.code||'read failed';throw Error('Coordinator journal unavailable: '+category);}
 }
 export function coordinatorEvents(taskId,after=0){return coordinatorEventBatch([{taskId,after}])[taskId]||[];}
-export async function syncTaskProgress({root,config,tasks=coordinatorTasks(),eventsReader,eventsBatchReader=coordinatorEventBatch,transport=fetch,now=Date.now()}){
+function progressJournalBatches(cursors){
+ const newest=cursors.reduce((highest,cursor)=>Math.max(highest,cursor.after),0);
+ const cutoff=newest-100_000;
+ const recent=[],older=[];
+ for(const cursor of cursors)(cursor.after>=cutoff?recent:older).push(cursor);
+ return [recent,older].filter(batch=>batch.length);
+}
+export async function syncTaskProgress({root,config,tasks=coordinatorTasks(),taskIds,eventsReader,eventsBatchReader=coordinatorEventBatch,transport=fetch,now=Date.now()}){
+ if(taskIds!==undefined&&(!Array.isArray(taskIds)||!taskIds.length||taskIds.some(id=>typeof id!=='string'||!/^[0-9a-f]{12}$/.test(id))))throw Error('Scoped sync requires exact coordinator task IDs');
+ const scope=taskIds===undefined?null:new Set(taskIds);
  const dir=path.join(root,'task-progress');await fs.mkdir(dir,{recursive:true,mode:0o700});
  const lock=path.join(dir,'sync.lock');let handle;
  try{handle=await fs.open(lock,'wx',0o600);await handle.writeFile(String(process.pid));}catch(error){if(error.code!=='EEXIST')throw error;const pid=Number(await fs.readFile(lock,'utf8'));if(!Number.isSafeInteger(pid)||pid<1)throw Error('Progress lock is unreadable; reconcile before retry');try{process.kill(pid,0);return {busy:true};}catch(e){if(e.code!=='ESRCH')throw e;}await fs.unlink(lock);return {retry:true};}
  try{
   const runtimeId=(await fs.readFile(path.join(root,'worker-id'),'utf8')).trim();
   const send=async(company,value)=>{const url=origin+'/api/company-ticket-task-progress/'+company,body=JSON.stringify(value),r=await transport(url,{method:'POST',headers:await signedHeaders(config.secrets[company],'POST',url,'Owner Mac task progress',body),body,redirect:'manual',signal:AbortSignal.timeout(45000)});const data=await r.json();if(!r.ok||data.accepted!==true)throw Error(data.error||'Progress receipt not accepted');return data;};
-  const files=(await fs.readdir(dir)).filter(f=>/^[0-9a-f]{12}\.json$/.test(f)),linked=new Set(),errors=[],roomLabels=new Map();
+  const files=(await fs.readdir(dir)).filter(f=>/^[0-9a-f]{12}\.json$/.test(f)&&(!scope||scope.has(f.slice(0,12)))),linked=new Set(),errors=[],roomLabels=new Map();
+  if(scope&&files.length!==scope.size)throw Error('Every scoped sync requires an existing ticket link');
   const taskById=new Map(tasks.map(t=>[t.id,t]));files.sort((a,b)=>Number(coverageGroup(taskById.get(a.slice(0,12))?.state)!=='current')-Number(coverageGroup(taskById.get(b.slice(0,12))?.state)!=='current'));
   const records=new Map(await Promise.all(files.map(async file=>[file,await read(path.join(dir,file))])));
   const cursors=files.flatMap(file=>{const r=records.get(file),t=tasks.find(t=>t.id===r.link.taskId);if(!t||r.retired&&t.state==='cancelled'||r.pending||t.identity!==identities[r.company])return [];
@@ -59,8 +76,12 @@ export async function syncTaskProgress({root,config,tasks=coordinatorTasks(),eve
    const prior=r.lastSnapshot;
    if(r.journalDrained&&prior&&['complete','cancelled'].includes(t.state)&&prior.state===t.state&&prior.stage===(t.stage||'')&&prior.commit===(t.head||null)&&JSON.stringify(prior.liveAcceptance)===JSON.stringify(t.liveAccepted===1?{commit:t.liveCommit,deploymentId:t.deploymentId,at:t.acceptanceAt}:null))return [];
    return [{taskId:t.id,after:r.eventCursor||0}];});
-  let eventBatch={},journalError=null;
-  if(!eventsReader)try{eventBatch=eventsBatchReader(cursors);}catch(error){journalError=error;}
+  const eventBatch={},journalErrors=new Map();
+  // An old cursor can require a full journal scan. It cannot invalidate an exact read for a newer task.
+  if(!eventsReader)for(const batch of progressJournalBatches(cursors)){
+   try{Object.assign(eventBatch,eventsBatchReader(batch));}
+   catch(error){for(const cursor of batch)journalErrors.set(cursor.taskId,error);}
+  }
   for(const file of files){const full=path.join(dir,file),record=records.get(file),task=tasks.find(t=>t.id===record.link.taskId);linked.add(record.link.taskId);roomLabels.set(record.link.taskId,record.receipt?.label);
    try{
     if(record.retired&&task?.state==='cancelled')continue;
@@ -72,7 +93,7 @@ export async function syncTaskProgress({root,config,tasks=coordinatorTasks(),eve
      const receipt=await send(record.company,{...report,runtimeId});if(receipt.reportId!==report.report.requestId||receipt.commit!==report.commit||receipt.taskId!==task.id)throw Error('Report receipt mismatch');
      record.reportReceipt={at:now,accepted:true,reportId:receipt.reportId,commit:receipt.commit};delete record.error;await write(full,record);
     }
-    if(!record.pending){const checkpoint=await read(path.join(dir,task.id+'.checkpoint.json'))||await read(path.join(os.homedir(),'.agent-workspaces/coordinator/worker-data',task.id,'ticket-checkpoint.json'));if(checkpoint){record.checkpoint=checkpoint.text;record.checkpointAt=checkpoint.at;}if(journalError&&cursors.some(c=>c.taskId===task.id))throw journalError;const milestones=eventsReader?eventsReader(task.id,record.eventCursor||0):(eventBatch[task.id]||[]);const snapshot={...(blockerForTask(task,now)?{blocker:blockerForTask(task,now)}:{}),...(task.task?{taskTitle:task.task.slice(0,200)}:{}),delivery:task.delivery||'merge',liveAcceptance:task.liveAccepted===1?{commit:task.liveCommit,deploymentId:task.deploymentId,at:task.acceptanceAt}:null,milestones,state:task.state,stage:task.stage||'',heartbeatAt:task.heartbeat?Math.floor(task.heartbeat*1000):null,checkpoint:record.checkpoint||'',checkpointAt:record.checkpointAt||null,commit:task.head||null},substantive=JSON.stringify({...snapshot,heartbeatAt:null,milestones:[]}),previous=record.lastSnapshot&&JSON.stringify({...record.lastSnapshot,heartbeatAt:null,milestones:[]});
+    if(!record.pending){const checkpoint=await read(path.join(dir,task.id+'.checkpoint.json'))||await read(path.join(os.homedir(),'.agent-workspaces/coordinator/worker-data',task.id,'ticket-checkpoint.json'));if(checkpoint){record.checkpoint=checkpoint.text;record.checkpointAt=checkpoint.at;}const journalError=journalErrors.get(task.id);if(journalError)throw journalError;const milestones=eventsReader?eventsReader(task.id,record.eventCursor||0):(eventBatch[task.id]||[]);const snapshot={...(blockerForTask(task,now)?{blocker:blockerForTask(task,now)}:{}),...(task.task?{taskTitle:task.task.slice(0,200)}:{}),delivery:task.delivery||'merge',liveAcceptance:task.liveAccepted===1?{commit:task.liveCommit,deploymentId:task.deploymentId,at:task.acceptanceAt}:null,milestones,state:task.state,stage:task.stage||'',heartbeatAt:task.heartbeat?Math.floor(task.heartbeat*1000):null,checkpoint:record.checkpoint||'',checkpointAt:record.checkpointAt||null,commit:task.head||null},substantive=JSON.stringify({...snapshot,heartbeatAt:null,milestones:[]}),previous=record.lastSnapshot&&JSON.stringify({...record.lastSnapshot,heartbeatAt:null,milestones:[]});
      if(!milestones.length&&substantive===previous&&(['complete','cancelled'].includes(task.state)||now-(record.receipt?.at||0)<60000))continue;
      record.pending={action:'progress',taskId:task.id,runtimeId,sequence:(record.sequence||0)+1,snapshot};await write(full,record);
     }
@@ -80,6 +101,7 @@ export async function syncTaskProgress({root,config,tasks=coordinatorTasks(),eve
     record.journalDrained=(record.pending.snapshot.milestones||[]).length<50;record.eventCursor=record.pending.snapshot.milestones?.at(-1)?.id||record.eventCursor||0;record.sequence=receipt.sequence;record.lastSnapshot=record.pending.snapshot;record.receipt={at:now,accepted:true,sequence:receipt.sequence,label:receipt.label||record.receipt?.label};roomLabels.set(task.id,record.receipt.label);delete record.pending;delete record.error;await write(full,record);
    }catch(error){record.error={at:now,message:String(error.message).slice(0,300)};await write(full,record);errors.push({taskId:record.link.taskId,company:record.company,terminal:['complete','cancelled'].includes(task?.state),...record.error});}
   }
+  if(scope)return {checkedAt:Date.now(),startedAt:now,status:errors.length?'reporting_failed':'ok',taskIds:[...scope],linked:linked.size,errors};
   const unlinked=tasks.filter(t=>Object.values(identities).includes(t.identity)&&!['complete','cancelled'].includes(t.state)&&!linked.has(t.id)).map(({id,identity,state})=>({id,identity,state,group:coverageGroup(state)}));
   const palette=['#83bcb0','#8faed5','#baa1d3','#c4b385','#87b9ca','#c599aa','#a2bb87','#aeabe0'];
   const roomTasks=tasks.filter(t=>linked.has(t.id)&&coverageGroup(t.state)==='current'&&t.heartbeat&&now-t.heartbeat*1000<90000).slice(0,64).map(t=>{let h=0;for(const c of t.id)h=(Math.imul(h,31)+c.charCodeAt(0))>>>0;return {taskId:t.id,label:taskLabel(roomLabels.get(t.id)||t.task||t.id),color:palette[h%palette.length],state:t.state,expiresAt:Math.floor(t.heartbeat*1000)+90000};});
@@ -128,6 +150,8 @@ async function main(){
   // Checkpoints use a separate atomic file so they cannot overwrite in-flight delivery state.
   const text=get('--text');if(typeof text!=='string'||!text.trim()||text.length>4000)throw Error('Checkpoint text under 4000 characters required');if(!await read(file))throw Error('Link this task before recording a checkpoint');await write(process.env.AGENT_COORDINATOR_TASK===taskId?path.join(process.env.TMPDIR,'ticket-checkpoint.json'):path.join(dir,taskId+'.checkpoint.json'),{text:text.trim(),at:Date.now()});console.log(JSON.stringify({queued:true,taskId}));return;
  }
- const config=JSON.parse(await fs.readFile(process.env.COMPANY_OPERATIONS_CONFIG,'utf8'));console.log(JSON.stringify(await syncTaskProgress({root,config})));
+ const taskIds=[];
+ for(let i=1;i<args.length;i+=2){if(args[i]!=='--task'||!args[i+1])throw Error('Use sync or sync --task EXACT_ID');taskIds.push(args[i+1]);}
+ const config=JSON.parse(await fs.readFile(process.env.COMPANY_OPERATIONS_CONFIG,'utf8'));console.log(JSON.stringify(await syncTaskProgress({root,config,taskIds:taskIds.length?taskIds:undefined})));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(error=>{console.error(error.message);process.exitCode=1;});
