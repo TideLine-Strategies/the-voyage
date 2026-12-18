@@ -192,3 +192,13 @@ Safari window binding in the private social runtime. The collector checks the
 owner profile's editing controls before reading the pinned TideLine Page report.
 A busy/changed tab or draft defers that source; it does not fall back to Cody's
 session. YouTube's original Atlas channel session remains independent.
+
+### Workflows and friction
+
+The existing signed WonPlace event feed accepts bounded semantic request outcome
+codes. Voyage summarizes the retained sample by workflow, read or write, errors
+and requests taking at least three seconds. It deduplicates event IDs and
+excludes other products from the WonPlace summary. This adds no polling or
+new provider connection. The existing incident feed still carries original
+Spring report references. Request outcomes are technical observations;
+business completion and human acceptance require separate evidence.

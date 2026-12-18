@@ -66,3 +66,31 @@ test('cockpit preferences persist by company and guests cannot read metrics or c
 test('GA4 reports stay editor-only and in the TideLine website scope',async()=>{
  const {call}=fixture();assert.equal((await call('tideline','ga4','GET',null,{role:'guest',id:'guest'})).status,403);assert.equal((await call('wonplace','ga4')).status,404);const response=await call('tideline','ga4');assert.equal(response.status,200);const body=await response.json();assert.equal(body.propertyId,'560552440');assert.equal(body.connected,false);assert.equal(body.status,'not_connected');assert.equal(body.totals,undefined);
 });
+
+test('workflow outcomes aggregate the retained WonPlace sample and exclude unrelated activity',()=>{
+ const values=[
+  {id:'a',source:'wonplace',kind:'activity',code:'outcome.attendance.write.ok.lt250'},
+  {id:'b',source:'wonplace',kind:'activity',code:'outcome.attendance.write.error.gte3000'},
+  {id:'c',source:'wonplace',kind:'activity',code:'outcome.schedule.read.ok.gte3000'},
+  {id:'d',source:'tideline',kind:'activity',code:'outcome.attendance.write.error.gte3000'},
+  {id:'e',source:'wonplace',kind:'activity',code:'click.button'}
+ ].map((value,index)=>companyEvent(value,100+index));
+ const result=snapshotFrom([...values,values[1]],200).workflowOutcomes;
+ assert.equal(result.observations,3);
+ assert.deepEqual(result.rows,[
+  {workflow:'attendance',mode:'write',total:2,errors:1,slow:1},
+  {workflow:'schedule',mode:'read',total:1,errors:0,slow:1}
+ ]);
+ assert.equal(result.firstAt,100);
+ assert.equal(result.lastAt,102);
+ assert.equal(snapshotFrom([],200).workflowOutcomes.observations,0);
+});
+
+test('attendance workflow stages preserve readback versus unconfirmed and avoid duplicate events',()=>{
+ const values=['started','verified','failed','unconfirmed'].map((state,index)=>companyEvent({
+  id:'stage-'+index,kind:'activity',source:'wonplace',code:'workflow.attendance.'+state
+ },100+index));
+ const result=snapshotFrom([...values,values[0]],200).workflowOutcomes;
+ assert.deepEqual(result.attendanceStages,{started:1,verified:1,failed:1,unconfirmed:1});
+ assert.equal(result.observations,0);
+});
