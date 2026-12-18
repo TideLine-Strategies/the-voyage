@@ -8,8 +8,41 @@ export function companyEvent(value, now = Date.now()) {
   if (value.kind === 'presence' && (!token.test(event.userId) || !token.test(event.sessionId))) throw Error('Invalid presence');
   return event;
 }
+// Analyze only the semantic outcome contract emitted by WonPlace.
+export function workflowOutcomes(events) {
+  const groups = new Map();
+  const seen = new Set();
+  const workflowStages = {started:0,verified:0,failed:0,unconfirmed:0};
+  let firstAt = null;
+  let lastAt = null;
+  for (const event of events) {
+    if (event.kind !== 'activity' || event.source !== 'wonplace' || seen.has(event.id)) continue;
+    const stage=String(event.code||'').match(/^workflow\.attendance\.(started|verified|failed|unconfirmed)$/)?.[1];
+    if(stage){seen.add(event.id);workflowStages[stage]++;continue;}
+    const match = String(event.code || '').match(/^outcome\.(attendance|coach-hours|schedule|rotations|enrollment|families|evaluation|billing|mailbox|makeup|support)\.(read|write)\.(ok|error)\.(lt250|lt1000|lt3000|gte3000)$/);
+    if (!match || !Number.isFinite(event.at)) continue;
+    seen.add(event.id);
+    const [, workflow, mode, result, bucket] = match;
+    const key = workflow + '.' + mode;
+    const row = groups.get(key) || { workflow, mode, total: 0, errors: 0, slow: 0 };
+    row.total++;
+    if (result === 'error') row.errors++;
+    if (bucket === 'gte3000') row.slow++;
+    groups.set(key, row);
+    firstAt = firstAt === null ? event.at : Math.min(firstAt, event.at);
+    lastAt = lastAt === null ? event.at : Math.max(lastAt, event.at);
+  }
+  return {
+    observations: [...groups.values()].reduce((sum,row)=>sum+row.total,0),
+    attendanceStages: workflowStages,
+    firstAt,
+    lastAt,
+    rows: [...groups.values()].sort((a,b)=>b.errors-a.errors || b.slow-a.slow || b.total-a.total || a.workflow.localeCompare(b.workflow)),
+    coverage: 'Retained WonPlace request outcomes only, up to seven days and 2000 company events. This is a bounded sample, not a count of business completions.'
+  };
+}
 export function snapshotFrom(events, now=Date.now()) {
   const sessions = new Map();
   for (const event of [...events].reverse()) if (event.kind === 'presence' && !sessions.has(event.sessionId)) sessions.set(event.sessionId,event);
-  return {asOf:now,events:events.slice(-200).reverse(),activeUsers:[...sessions.values()].filter(e=>e.action!=='left'&&now-e.at<90000),coverage:'Active means visible and active within 90 seconds. Recent events are retained for 7 days, capped at 2000 per company. Staff activity only; portal visitors and historical sessions are not yet instrumented.'};
+  return {asOf:now,workflowOutcomes:workflowOutcomes(events),events:events.slice(-200).reverse(),activeUsers:[...sessions.values()].filter(e=>e.action!=='left'&&now-e.at<90000),coverage:'Active means visible and active within 90 seconds. Recent events are retained for 7 days, capped at 2000 per company. Staff activity only; portal visitors and historical sessions are not yet instrumented.'};
 }

@@ -5,7 +5,33 @@
   async function request(path,options={}){const r=await fetch('/api/companies/'+company+path,{credentials:'same-origin',cache:'no-store',...options,headers:{'content-type':'application/json'}});const data=await r.json();if(!r.ok)throw Error(data.error||'Company data unavailable');return data;}
   function section(title){const box=node('section');box.className='dlsec';box.append(node('h2',title));return box;}
   function rows(host,items,render,empty){host.replaceChildren();if(!items.length)host.append(node('p',empty));for(const item of items)host.append(render(item));}
-  function paintLive(data){lastSnapshot=data;window.VoyageCockpit?.update(data||{});const now=Date.now();rows($('companyUsers'),(data?.activeUsers||[]).filter(e=>now-e.at<90000),e=>node('p',`${e.userName||e.userId} · ${e.page||'Workspace'} · last seen ${new Date(e.at).toLocaleTimeString()}`),'No recently active staff reported.');rows($('companyEvents'),data?.events||[],e=>{const p=node('p',`${new Date(e.at).toLocaleTimeString()} · ${e.userName||e.source} · ${e.code||e.action||e.kind} · ${e.page||''}`);if(e.ticketId){const a=node('a',' Open original report');a.href='https://premieros-preview.signallabs.workers.dev/?page=developer';a.target='_blank';a.rel='noopener';a.title='Original report '+e.ticketId;p.append(a,node('small',' · '+e.ticketId));}return p;},'No events received yet.');$('companyCoverage').textContent=data?.coverage||'Live collection is not configured yet.';}
+  function paintWorkflowOutcomes(data){
+    const eventHost=$('companyEvents');
+    if(!eventHost)return;
+    let host=$('companyWorkflowOutcomes');
+    if(!host){host=node('section');host.id='companyWorkflowOutcomes';host.className='dlsec';eventHost.before(host);}
+    host.hidden=company!=='wonplace';
+    host.replaceChildren();
+    if(host.hidden)return;
+    host.append(node('h2','Workflow friction'));
+    const summary=data?.workflowOutcomes;
+    if(!summary){host.append(node('p','Outcome analytics unavailable for this snapshot.'));return;}
+    host.append(node('p',summary.coverage));
+    if(!summary.observations)host.append(node('p','No measured request outcomes in the retained sample.'));
+    host.append(node('p',summary.observations+' request observations'));
+    const stages=summary.attendanceStages;
+    if(stages&&Object.values(stages).some(Boolean)){
+      host.append(node('h3','Attendance readback'),
+        node('p',stages.started+' starts · '+stages.verified+' verified · '+stages.failed+' failures · '+stages.unconfirmed+' unconfirmed'));
+    }
+    for(const item of summary.rows){
+      const row=node('div');
+      row.append(node('strong',item.workflow.replaceAll('-',' ')+' · '+item.mode),
+        node('p',item.total+' requests · '+item.errors+' failures · '+item.slow+' at least 3 seconds'));
+      host.append(row);
+    }
+  }
+  function paintLive(data){lastSnapshot=data;paintWorkflowOutcomes(data);window.VoyageCockpit?.update(data||{});const now=Date.now();rows($('companyUsers'),(data?.activeUsers||[]).filter(e=>now-e.at<90000),e=>node('p',`${e.userName||e.userId} · ${e.page||'Workspace'} · last seen ${new Date(e.at).toLocaleTimeString()}`),'No recently active staff reported.');rows($('companyEvents'),data?.events||[],e=>{const p=node('p',`${new Date(e.at).toLocaleTimeString()} · ${e.userName||e.source} · ${e.code||e.action||e.kind} · ${e.page||''}`);if(e.ticketId){const a=node('a',' Open original report');a.href='https://premieros-preview.signallabs.workers.dev/?page=developer';a.target='_blank';a.rel='noopener';a.title='Original report '+e.ticketId;p.append(a,node('small',' · '+e.ticketId));}return p;},'No events received yet.');$('companyCoverage').textContent=data?.coverage||'Live collection is not configured yet.';}
   function stop(){generation++;clearTimeout(retry);clearTimeout(renew);retry=renew=null;if(socket){socket.onclose=null;socket.close();socket=null;}}
   function connect(){if(!opened||document.hidden)return;const mine=generation,url=new URL('/api/companies/'+company+'/live',location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';status('Connecting live stream…');socket=new WebSocket(url);socket.onopen=()=>{failures=0;status('Live activity connected');renew=setTimeout(()=>{stop();connect();},55000);};socket.onmessage=event=>{if(mine!==generation)return;try{paintLive(JSON.parse(event.data));}catch{status('An update could not be read.');}};socket.onclose=()=>{if(mine!==generation||!opened||document.hidden)return;clearTimeout(renew);if(++failures>5){status('Live connection paused. Select Refresh to retry.');return;}status('Disconnected · retrying with backoff');retry=setTimeout(connect,Math.min(60000,2000*2**failures));};socket.onerror=()=>status('Live connection unavailable. Recent data may be stale.');}
   function paint(data){
