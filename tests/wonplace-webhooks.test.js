@@ -12,3 +12,57 @@ test('failed or mismatched receipts retain the durable callback',async()=>{const
 test('a callback failure rolls back task progress, and a later heartbeat cannot erase its intent',async()=>{const {sourceTaskProgress}=await import('../src/ticket-task-progress.js'),env=environment();env.WONPLACE_OPERATIONS_SECRET=secret;await env.DB.prepare('CREATE TABLE members(id TEXT PRIMARY KEY,role TEXT,active INTEGER,email TEXT)').bind().run();await env.DB.prepare('INSERT INTO members VALUES(?,?,?,?)').bind('QS','edit',1,'q.stewart@tidelinestrats.com').run();await receiveWonPlaceWebhook(await request(),env,report);const deliver=async(url,opts)=>{const p=JSON.parse(opts.body);return Response.json({ok:true,eventId:p.eventId,ticketId:p.ticketId});};await flushWonPlaceCallbacks(env,deliver);const taskId='abcdef123456',runtimeId=crypto.randomUUID(),url='https://voyage.tidelinestrats.com/api/company-ticket-task-progress/wonplace';const call=async value=>{const body=JSON.stringify(value);return sourceTaskProgress(new Request(url,{method:'POST',headers:await signedHeaders(secret,'POST',url,'Fixture task',body),body}),env,r=>r.json());};assert.equal((await call({action:'link',taskId,runtimeId,ticket:id,identity:'github.com/quanbuilds/premieros',agent:'codex',requestedBy:'QS',lead:false})).status,201);const snapshot={state:'working',stage:'test',heartbeatAt:Date.now()},value={action:'progress',taskId,runtimeId,sequence:1,snapshot},batch=env.DB.batch.bind(env.DB);env.DB.batch=stmts=>batch(stmts.map((s,i)=>i===1?{run:async()=>{throw Error('Injected callback write failure');}}:s));await assert.rejects(call(value),/Injected/);assert.equal(JSON.parse((await read(env,'company_ticket_tasks'))[0].data_json).sequence,0);assert.equal((await read(env,'wonplace_callback_outbox')).length,0);env.DB.batch=batch;assert.equal((await call(value)).status,200);assert.equal((await read(env,'wonplace_callback_outbox')).length,1);assert.equal((await call({...value,sequence:2,snapshot:{...snapshot,heartbeatAt:Date.now()+1}})).status,200);assert.equal((await read(env,'wonplace_callback_outbox')).length,1);await flushWonPlaceCallbacks(env,deliver);assert.equal((await read(env,'wonplace_callback_outbox')).length,0);});
 test('followup wakeups retain current triage instead of returning a working ticket to open',async()=>{const env=environment();await receiveWonPlaceWebhook(await request(),env,report);await handleCompanyTickets(new Request('https://voyage.example/api/company-tickets/'+id+'?company=wonplace',{method:'PATCH',body:JSON.stringify({expectedRevision:1,status:'in_progress',assignee:'Cody'})}),env,{id:'QS',name:'Quan',role:'edit'},['api','company-tickets',id]);await receiveWonPlaceWebhook(await request(id,crypto.randomUUID()),env,report);const queued=(await read(env,'wonplace_callback_outbox')).map(r=>JSON.parse(r.data_json)).sort((a,b)=>a.revision-b.revision);assert.equal(queued.at(-1).status,'in_progress');assert.equal(queued.at(-1).assignee,'Cody');});
 test('automatic intake respects an existing managed task even when no queued job exists',async()=>{const {drainSupportIntake}=await import('../src/wonplace-support.js'),env=environment();env.WONPLACE_SUPPORT_AUTOMATION='true';await env.DB.prepare('CREATE TABLE members(id TEXT,name TEXT,email TEXT,role TEXT,active INTEGER)').bind().run();await env.DB.prepare('INSERT INTO members VALUES(?,?,?,?,?)').bind('QS','Quan','q.stewart@tidelinestrats.com','edit',1).run();await env.DB.prepare('INSERT INTO documents(collection,id,data_json,updated_at) VALUES(?,?,?,?)').bind('company_ticket_tasks','wonplace:abcdef123456',JSON.stringify({company:'wonplace',ticket:id,snapshot:{state:'working'}}),Date.now()).run();let claims=0;const transport=async(url,opts)=>{const p=JSON.parse(opts.body);if(p.operation==='poll')return Response.json({items:[{id:eventId,ticketId:id,kind:'investigate'}]});claims++;throw Error('Existing task must keep ownership');};assert.equal((await drainSupportIntake(env,crypto.randomUUID(),transport)).queued,0);assert.equal(claims,0);});
+
+test('verified urgent source creates and promotes the exact Company ticket without resetting triage or downgrading on follow-up',async()=>{
+ const env=environment();
+ const source=urgency=>async()=>Response.json({issue:{id,title:'Fictional roster',description:'Wrong day',urgency}});
+ await receiveWonPlaceWebhook(await request(),env,source(25));
+ const patch=await handleCompanyTickets(new Request('https://voyage.example/api/company-tickets/'+id+'?company=wonplace',{method:'PATCH',body:JSON.stringify({expectedRevision:1,status:'in_progress',assignee:'Cody'})}),env,{id:'QS',name:'Quan',role:'edit'},['api','company-tickets',id]);
+ assert.equal(patch.status,200);
+ const promotion=crypto.randomUUID();
+ await receiveWonPlaceWebhook(await request(id,promotion),env,source(90));
+ let row=(await read(env,'company_tickets'))[0],ticket=JSON.parse(row.data_json);
+ assert.equal(ticket.priority,'urgent');assert.equal(ticket.status,'in_progress');assert.equal(ticket.assignee,'Cody');
+ assert.equal(ticket.history.filter(event=>event.action==='Staff marked the original report urgent').length,1);
+ const revision=row.revision;
+ await receiveWonPlaceWebhook(await request(id,promotion),env,()=>{throw Error('No replay fetch');});
+ await receiveWonPlaceWebhook(await request(id,crypto.randomUUID()),env,source(25));
+ row=(await read(env,'company_tickets'))[0];ticket=JSON.parse(row.data_json);
+ assert.equal(row.revision,revision);assert.equal(ticket.priority,'urgent');assert.equal(ticket.status,'in_progress');
+ const fresh=environment();await receiveWonPlaceWebhook(await request(),fresh,source(90));
+ assert.equal(JSON.parse((await read(fresh,'company_tickets'))[0].data_json).priority,'urgent');
+});
+
+test('durable intake uses the claimed source urgency when the immediate webhook did not arrive',async()=>{
+ const {drainSupportIntake}=await import('../src/wonplace-support.js');
+ const env=environment();env.WONPLACE_SUPPORT_AUTOMATION='true';
+ await env.DB.prepare('CREATE TABLE members(id TEXT,name TEXT,email TEXT,role TEXT,active INTEGER)').bind().run();
+ await env.DB.prepare('INSERT INTO members VALUES(?,?,?,?,?)').bind('QS','Quan','q.stewart@tidelinestrats.com','edit',1).run();
+ const runtime=crypto.randomUUID(),outboxId=crypto.randomUUID(),claimToken=crypto.randomUUID();
+ const calls=[];
+ const transport=async(url,options)=>{
+  const args=JSON.parse(options.body);calls.push(args.operation);
+  if(args.operation==='poll')return Response.json({items:[{id:outboxId,ticketId:id,kind:'investigate'}]});
+  if(args.operation==='claim')return Response.json({ticketId:id,claimToken,urgency:90,report:{id,title:'Fictional urgent schedule',body:'Wrong day',images:[]}});
+  if(args.operation==='ack'){assert.equal(args.id,outboxId);assert.equal(args.claimToken,claimToken);return Response.json({ok:true});}
+  throw Error('Unexpected source request');
+ };
+ assert.equal((await drainSupportIntake(env,runtime,transport)).queued,1);
+ assert.deepEqual(calls,['poll','claim','ack']);
+ assert.equal(JSON.parse((await read(env,'company_tickets'))[0].data_json).priority,'urgent');
+ assert.equal((await read(env,'company_ticket_jobs')).length,1);
+ const callbacks=await read(env,'wonplace_callback_outbox');
+ assert.equal(callbacks.length,1);const callback=JSON.parse(callbacks[0].data_json);
+ assert.equal(callback.ticketId,id);assert.equal(callback.companyTicketId,id);assert.equal(callback.origin,'spring');
+ assert.equal((await drainSupportIntake(env,runtime,transport)).queued,0);
+ assert.equal((await read(env,'company_ticket_jobs')).length,1);
+ assert.equal((await read(env,'wonplace_callback_outbox')).length,1);
+ const seen=[];
+ await assert.rejects(flushWonPlaceCallbacks(env,async()=>Response.json({ok:false})),/receipt mismatch/);
+ assert.equal((await read(env,'wonplace_callback_outbox')).length,1);
+ await flushWonPlaceCallbacks(env,async(url,options)=>{const body=JSON.parse(options.body);seen.push(body);return Response.json({ok:true,eventId:body.eventId,ticketId:body.ticketId});});
+ assert.equal(seen.length,1);assert.equal(seen[0].ticketId,id);
+ assert.equal((await read(env,'wonplace_callback_outbox')).length,0);
+ assert.equal((await drainSupportIntake(env,runtime,transport)).queued,0);
+ assert.equal((await read(env,'wonplace_callback_outbox')).length,0);
+});
